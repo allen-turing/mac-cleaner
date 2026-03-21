@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use std::collections::HashMap;
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
     execute,
@@ -28,7 +29,8 @@ use ratatui::{
 use walkdir::WalkDir;
 
 enum WorkerEvent {
-    DirSize(usize, u64),
+    DirSize(PathBuf, u64),
+    DirProgress(PathBuf, u64),
     FoundLargeItem(DirItem),
     ScanComplete,
 }
@@ -54,6 +56,7 @@ struct App {
     is_deep_search: bool,
     deep_search_min_size: u64,
     is_hotspots_view: bool,
+    size_cache: HashMap<PathBuf, u64>,
 }
 
 impl App {
@@ -71,6 +74,7 @@ impl App {
             is_deep_search: flat_mode,
             deep_search_min_size: min_size_mb * 1024 * 1024,
             is_hotspots_view: false,
+            size_cache: HashMap::new(),
         }
     }
 
@@ -121,18 +125,28 @@ impl App {
 
         for (name, path) in hotspots {
             if path.exists() {
+                let cached = self.size_cache.get(&path).copied();
                 self.items.push(DirItem {
                     name: format!("🔥 {}", name),
                     path,
                     is_dir: true,
-                    size: 0,
-                    size_computed: false,
+                    size: cached.unwrap_or(0),
+                    size_computed: cached.is_some(),
                 });
             }
         }
 
-        for (i, item) in self.items.iter().enumerate() {
-            dirs_to_scan.push((i, item.path.clone()));
+        self.items.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for item in self.items.iter() {
+            if !item.size_computed {
+                dirs_to_scan.push(item.path.clone());
+            }
+        }
+
+        if dirs_to_scan.is_empty() {
+            self.scanning = false;
+            return;
         }
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -141,12 +155,14 @@ impl App {
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            for (idx, dir_path) in dirs_to_scan {
-                if cancel.load(Ordering::SeqCst) { break; }
+            use rayon::prelude::*;
+            dirs_to_scan.into_par_iter().for_each_with(tx.clone(), |sender, dir_path| {
+                if cancel.load(Ordering::SeqCst) { return; }
                 
                 let mut total = 0;
+                let mut files_scanned = 0;
                 for entry in WalkDir::new(&dir_path).min_depth(1).into_iter().filter_map(|e| e.ok()) {
-                    if cancel.load(Ordering::SeqCst) { break; }
+                    if cancel.load(Ordering::SeqCst) { return; }
                     if let Ok(metadata) = entry.metadata() {
                         if metadata.is_file() {
                             #[cfg(unix)]
@@ -160,11 +176,15 @@ impl App {
                             }
                         }
                     }
+                    files_scanned += 1;
+                    if files_scanned % 500 == 0 {
+                        let _ = sender.send(WorkerEvent::DirProgress(dir_path.clone(), total));
+                    }
                 }
                 if !cancel.load(Ordering::SeqCst) {
-                    let _ = tx.send(WorkerEvent::DirSize(idx, total));
+                    let _ = sender.send(WorkerEvent::DirSize(dir_path.clone(), total));
                 }
-            }
+            });
             let _ = tx.send(WorkerEvent::ScanComplete);
         });
     }
@@ -284,8 +304,6 @@ impl App {
             return;
         };
 
-        let mut dirs_to_scan = Vec::new();
-
         for entry in entries.flatten() {
             let metadata = entry.metadata().ok();
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
@@ -308,6 +326,13 @@ impl App {
                 if self.deep_search_min_size > 0 && size < self.deep_search_min_size {
                     continue;
                 }
+            } else if let Some(&cached) = self.size_cache.get(&entry.path()) {
+                size = cached;
+                size_computed = true;
+
+                if self.deep_search_min_size > 0 && size < self.deep_search_min_size {
+                    continue;
+                }
             }
 
             self.items.push(DirItem {
@@ -319,12 +344,18 @@ impl App {
             });
         }
 
-        self.items.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+        self.items.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for (i, item) in self.items.iter().enumerate() {
-            if item.is_dir {
-                dirs_to_scan.push((i, item.path.clone()));
+        let mut dirs_to_scan = Vec::new();
+        for item in self.items.iter() {
+            if item.is_dir && !item.size_computed {
+                dirs_to_scan.push(item.path.clone());
             }
+        }
+
+        if dirs_to_scan.is_empty() {
+            self.scanning = false;
+            return;
         }
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));
@@ -333,16 +364,14 @@ impl App {
         self.rx = Some(rx);
 
         thread::spawn(move || {
-            for (idx, dir_path) in dirs_to_scan {
-                if cancel.load(Ordering::SeqCst) {
-                    break;
-                }
+            use rayon::prelude::*;
+            dirs_to_scan.into_par_iter().for_each_with(tx.clone(), |sender, dir_path| {
+                if cancel.load(Ordering::SeqCst) { return; }
 
                 let mut total = 0;
+                let mut files_scanned = 0;
                 for entry in WalkDir::new(&dir_path).min_depth(1).into_iter().filter_map(|e| e.ok()) {
-                    if cancel.load(Ordering::SeqCst) {
-                        break;
-                    }
+                    if cancel.load(Ordering::SeqCst) { return; }
                     if let Ok(metadata) = entry.metadata() {
                         if metadata.is_file() {
                             #[cfg(unix)]
@@ -356,11 +385,15 @@ impl App {
                             }
                         }
                     }
+                    files_scanned += 1;
+                    if files_scanned % 500 == 0 {
+                        let _ = sender.send(WorkerEvent::DirProgress(dir_path.clone(), total));
+                    }
                 }
                 if !cancel.load(Ordering::SeqCst) {
-                    let _ = tx.send(WorkerEvent::DirSize(idx, total));
+                    let _ = sender.send(WorkerEvent::DirSize(dir_path.clone(), total));
                 }
-            }
+            });
             let _ = tx.send(WorkerEvent::ScanComplete);
         });
     }
@@ -370,10 +403,17 @@ impl App {
         if let Some(rx) = &self.rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
-                    WorkerEvent::DirSize(idx, size) => {
-                        if idx < self.items.len() {
-                            self.items[idx].size = size;
-                            self.items[idx].size_computed = true;
+                    WorkerEvent::DirSize(path, size) => {
+                        if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
+                            item.size = size;
+                            item.size_computed = true;
+                            self.size_cache.insert(path, size);
+                            updated = true;
+                        }
+                    }
+                    WorkerEvent::DirProgress(path, size) => {
+                        if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
+                            item.size = size;
                             updated = true;
                         }
                     }
@@ -398,7 +438,10 @@ impl App {
                 self.items.retain(|i| !i.size_computed || i.size >= self.deep_search_min_size);
             }
 
-            self.items.sort_by(|a, b| b.size.cmp(&a.size));
+            if !self.scanning {
+                self.items.sort_by(|a, b| b.size.cmp(&a.size));
+            }
+
             if let Some(name) = selected_name {
                 if let Some(new_idx) = self.items.iter().position(|i| i.name == name) {
                     self.state.select(Some(new_idx));
@@ -465,6 +508,9 @@ impl App {
                 } else {
                     let _ = fs::remove_file(&path);
                 }
+                
+                self.size_cache.clear();
+
                 self.items.remove(selected);
                 if self.items.is_empty() {
                     self.state.select(None);
@@ -621,6 +667,8 @@ fn ui(f: &mut Frame, app: &mut App) {
             let icon = if i.is_dir { "📁" } else { "📄" };
             let size_str = if i.size_computed {
                 format_size(i.size)
+            } else if i.size > 0 {
+                format!("~ {}", format_size(i.size))
             } else {
                 "Calculating...".into()
             };
