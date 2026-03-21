@@ -53,10 +53,11 @@ struct App {
     rx: Option<mpsc::Receiver<WorkerEvent>>,
     is_deep_search: bool,
     deep_search_min_size: u64,
+    is_hotspots_view: bool,
 }
 
 impl App {
-    fn new(min_size_mb: u64) -> App {
+    fn new(min_size_mb: u64, flat_mode: bool) -> App {
         let current_path = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         App {
             current_path,
@@ -67,16 +68,19 @@ impl App {
             show_delete_confirm: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             rx: None,
-            is_deep_search: min_size_mb > 0,
+            is_deep_search: flat_mode,
             deep_search_min_size: min_size_mb * 1024 * 1024,
+            is_hotspots_view: false,
         }
     }
 
     fn enter_dir(&mut self) {
         if let Some(selected) = self.state.selected() {
-            if self.items[selected].is_dir {
-                let new_path = self.items[selected].path.clone();
-                self.load_dir(new_path);
+            if let Some(item) = self.items.get(selected) {
+                if item.is_dir {
+                    let new_path = item.path.clone();
+                    self.load_dir(new_path);
+                }
             }
         }
     }
@@ -86,6 +90,83 @@ impl App {
         if let Some(parent) = self.current_path.parent() {
             self.load_dir(parent.to_path_buf());
         }
+    }
+
+    fn load_hotspots(&mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.rx = None;
+
+        self.current_path = PathBuf::from("Hotspots Overview");
+        self.items.clear();
+        self.state.select(Some(0));
+        self.scanning = true;
+        self.error_msg = None;
+        self.is_deep_search = false;
+        self.is_hotspots_view = true;
+
+        let home_dir = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()));
+
+        let hotspots = vec![
+            ("Downloads", home_dir.join("Downloads")),
+            ("Caches", home_dir.join("Library/Caches")),
+            ("Logs", home_dir.join("Library/Logs")),
+            ("Trash", home_dir.join(".Trash")),
+            ("Xcode DerivedData", home_dir.join("Library/Developer/Xcode/DerivedData")),
+            ("Xcode Archives", home_dir.join("Library/Developer/Xcode/Archives")),
+            ("iOS DeviceSupport", home_dir.join("Library/Developer/Xcode/iOS DeviceSupport")),
+            ("Docker Volumes", home_dir.join("Library/Containers/com.docker.docker/Data/vms")),
+        ];
+
+        let mut dirs_to_scan = Vec::new();
+
+        for (name, path) in hotspots {
+            if path.exists() {
+                self.items.push(DirItem {
+                    name: format!("🔥 {}", name),
+                    path,
+                    is_dir: true,
+                    size: 0,
+                    size_computed: false,
+                });
+            }
+        }
+
+        for (i, item) in self.items.iter().enumerate() {
+            dirs_to_scan.push((i, item.path.clone()));
+        }
+
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel_flag.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+
+        thread::spawn(move || {
+            for (idx, dir_path) in dirs_to_scan {
+                if cancel.load(Ordering::SeqCst) { break; }
+                
+                let mut total = 0;
+                for entry in WalkDir::new(&dir_path).min_depth(1).into_iter().filter_map(|e| e.ok()) {
+                    if cancel.load(Ordering::SeqCst) { break; }
+                    if let Ok(metadata) = entry.metadata() {
+                        if metadata.is_file() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                total += metadata.blocks() * 512;
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                total += metadata.len();
+                            }
+                        }
+                    }
+                }
+                if !cancel.load(Ordering::SeqCst) {
+                    let _ = tx.send(WorkerEvent::DirSize(idx, total));
+                }
+            }
+            let _ = tx.send(WorkerEvent::ScanComplete);
+        });
     }
 
     fn load_deep_search(&mut self) {
@@ -99,6 +180,7 @@ impl App {
         self.scanning = true;
         self.error_msg = None;
         self.is_deep_search = true;
+        self.is_hotspots_view = false;
 
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel_flag.clone();
@@ -194,6 +276,7 @@ impl App {
         self.scanning = true;
         self.error_msg = None;
         self.is_deep_search = false;
+        self.is_hotspots_view = false;
 
         let Ok(entries) = fs::read_dir(&path) else {
             self.error_msg = Some("Permission denied".into());
@@ -221,6 +304,10 @@ impl App {
                     size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
                 }
                 size_computed = true;
+
+                if self.deep_search_min_size > 0 && size < self.deep_search_min_size {
+                    continue;
+                }
             }
 
             self.items.push(DirItem {
@@ -305,14 +392,33 @@ impl App {
         }
 
         if updated {
-            let selected_name = self.state.selected().map(|i| self.items[i].name.clone());
+            let selected_name = self.state.selected().and_then(|i| self.items.get(i)).map(|i| i.name.clone());
+
+            if self.deep_search_min_size > 0 && !self.is_deep_search && !self.is_hotspots_view {
+                self.items.retain(|i| !i.size_computed || i.size >= self.deep_search_min_size);
+            }
+
             self.items.sort_by(|a, b| b.size.cmp(&a.size));
             if let Some(name) = selected_name {
                 if let Some(new_idx) = self.items.iter().position(|i| i.name == name) {
                     self.state.select(Some(new_idx));
+                } else {
+                    self.state.select(if self.items.is_empty() { None } else { Some(0) });
                 }
+            } else {
+                self.state.select(if self.items.is_empty() { None } else { Some(0) });
             }
         }
+    }
+
+    fn go_top(&mut self) {
+        if self.items.is_empty() { return; }
+        self.state.select(Some(0));
+    }
+
+    fn go_bottom(&mut self) {
+        if self.items.is_empty() { return; }
+        self.state.select(Some(self.items.len().saturating_sub(1)));
     }
 
     fn next(&mut self) {
@@ -351,18 +457,20 @@ impl App {
 
     fn delete_selected(&mut self) {
         if let Some(selected) = self.state.selected() {
-            let path = self.items[selected].path.clone();
-            let is_dir = self.items[selected].is_dir;
-            if is_dir {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
-            }
-            self.items.remove(selected);
-            if self.items.is_empty() {
-                self.state.select(None);
-            } else if selected >= self.items.len() {
-                self.state.select(Some(self.items.len() - 1));
+            if let Some(item) = self.items.get(selected).cloned() {
+                let path = item.path;
+                let is_dir = item.is_dir;
+                if is_dir {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+                self.items.remove(selected);
+                if self.items.is_empty() {
+                    self.state.select(None);
+                } else if selected >= self.items.len() {
+                    self.state.select(Some(self.items.len() - 1));
+                }
             }
         }
         self.show_delete_confirm = false;
@@ -382,9 +490,13 @@ fn format_size(size: u64) -> String {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().collect();
-    let mut min_size_mb = 0;
+    let mut min_size_mb = 500;
+    let mut flat_mode = false;
 
     for i in 1..args.len() {
+        if args[i] == "--flat" {
+            flat_mode = true;
+        }
         if args[i] == "--min-size" && i + 1 < args.len() {
             if let Ok(v) = args[i + 1].parse::<u64>() {
                 min_size_mb = v;
@@ -398,12 +510,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(min_size_mb);
+    let mut app = App::new(min_size_mb, flat_mode);
 
-    if min_size_mb > 0 {
+    if flat_mode {
         app.load_deep_search();
     } else {
-        app.load_dir(app.current_path.clone());
+        app.load_hotspots();
     }
 
     let res = run_app(&mut terminal, &mut app);
@@ -429,7 +541,25 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<
         terminal.draw(|f| ui(f, app))?;
 
         if event::poll(Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
+            let ev = event::read()?;
+            if let Event::Mouse(mouse_event) = ev {
+                match mouse_event.kind {
+                    crossterm::event::MouseEventKind::ScrollDown => app.next(),
+                    crossterm::event::MouseEventKind::ScrollUp => app.previous(),
+                    crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                        let list_y_start = 4;
+                        let row = mouse_event.row;
+                        if row >= list_y_start {
+                            let offset = app.state.offset();
+                            let index = (row - list_y_start) as usize + offset;
+                            if index < app.items.len() {
+                                app.state.select(Some(index));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let Event::Key(key) = ev {
                 if app.show_delete_confirm {
                     match key.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => app.delete_selected(),
@@ -443,8 +573,12 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Down | KeyCode::Char('j') => app.next(),
                     KeyCode::Up | KeyCode::Char('k') => app.previous(),
+                    KeyCode::Char('t') => app.go_top(),
+                    KeyCode::Char('b') => app.go_bottom(),
                     KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => app.enter_dir(),
-                    KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => app.go_up(),
+                    KeyCode::Backspace | KeyCode::Left => app.go_up(),
+                    KeyCode::Char('h') => app.go_up(),
+                    KeyCode::Char('m') => app.load_hotspots(),
                     KeyCode::Char('d') | KeyCode::Delete => {
                         if app.state.selected().is_some() {
                             app.show_delete_confirm = true;
@@ -524,10 +658,10 @@ fn ui(f: &mut Frame, app: &mut App) {
     } else if app.scanning {
         "Scanning directories... (This may take a minute)".to_string()
     } else {
-        if app.is_deep_search {
-            "q/Esc: Quit | d/Del: Delete | Enter/Right: Open Directory".to_string()
+        if app.is_deep_search || app.is_hotspots_view {
+            "q/Esc: Quit | d/Del: Delete | Enter/Right: Open | t/b: Top/Bottom | m: Hotspots".to_string()
         } else {
-            "q/Esc: Quit | d/Del: Delete | Enter/Right: Open | Backspace/Left: Go Up | r: Refresh".to_string()
+            "q/Esc: Quit | d/Del: Delete | Enter/Right: Open | Backspace/Left: Up | t/b: Top/Bottom | m: Hotspots".to_string()
         }
     };
 
@@ -538,10 +672,14 @@ fn ui(f: &mut Frame, app: &mut App) {
     if app.show_delete_confirm {
         let block = Block::default().title(" Confirm Deletion ").borders(Borders::ALL);
         let text = if let Some(selected) = app.state.selected() {
-            format!(
-                "Are you sure you want to permanently delete '{}'?\n\n(y/Enter to confirm, n/Esc to cancel)",
-                app.items[selected].name
-            )
+            if let Some(item) = app.items.get(selected) {
+                format!(
+                    "Are you sure you want to permanently delete '{}'?\n\n(y/Enter to confirm, n/Esc to cancel)",
+                    item.name
+                )
+            } else {
+                "".to_string()
+            }
         } else {
             "".to_string()
         };
