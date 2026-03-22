@@ -10,7 +10,7 @@ Because the compiled macOS binary is included in this repository, you **do not**
 
 1. Open your Terminal and clone this repository:
    ```bash
-   git clone https://github.com/YOUR_USERNAME_HERE/mac-cleaner.git
+   git clone https://github.com/allen-turing/mac-cleaner.git
    cd mac-cleaner
    ```
 2. Simply execute the pre-built binary:
