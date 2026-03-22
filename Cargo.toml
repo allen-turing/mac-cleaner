@@ -8,3 +8,10 @@ ratatui = "0.26"
 crossterm = "0.27"
 walkdir = "2.4"
 rayon = "1.8"
+
+[profile.release]
+opt-level = "z"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
