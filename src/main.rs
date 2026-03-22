@@ -540,6 +540,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut flat_mode = false;
 
     for i in 1..args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            println!("Mac Storage Analyzer (TUI)");
+            println!("Usage: mac-cleaner [OPTIONS]");
+            println!("\nOptions:");
+            println!("  -h, --help               Print this help menu and exit");
+            println!("      --flat               Run a global deep-search starting from your Home directory instead of the Hotspots menu");
+            println!("      --min-size <MB>      Set the minimum folder size to display in MB (Default: 500)");
+            println!("\nExamples:");
+            println!("  mac-cleaner                        (Launch fast interactive Hotspots view)");
+            println!("  mac-cleaner --flat                 (Scan entire ~ directory recursively)");
+            println!("  mac-cleaner --flat --min-size 1000 (Find everything over 1GB)");
+            return Ok(());
+        }
         if args[i] == "--flat" {
             flat_mode = true;
         }
